@@ -388,6 +388,52 @@
     return pairs;
   }
 
+  // 找出内容相同、只是分段不同的连续段落（如一段对多段）。
+  // 返回 [leftStart, leftEnd, rightStart, rightEnd]，按顺序排列。
+  function regroupEqual(i1, i2, j1, j2, aNorms, bNorms) {
+    const groups = [];
+    const byHead = new Map();
+    const head = (s) => s.slice(0, 1);
+    for (let j = j1; j < j2; j++) {
+      const k = head(bNorms[j]);
+      if (!byHead.has(k)) byHead.set(k, []);
+      byHead.get(k).push(j);
+    }
+    let minJ = j1;
+    let i = i1;
+    while (i < i2) {
+      let found = null;
+      const cands = byHead.get(head(aNorms[i])) || [];
+      for (const j of cands) {
+        if (j < minJ) continue;
+        let a = aNorms[i];
+        let b = bNorms[j];
+        let ei = i + 1;
+        let ej = j + 1;
+        while (a !== b) {
+          if (a.length === b.length) break;
+          if (a.length < b.length) {
+            if (ei >= i2 || !b.startsWith(a)) break;
+            a += aNorms[ei++];
+          } else {
+            if (ej >= j2 || !a.startsWith(b)) break;
+            b += bNorms[ej++];
+          }
+        }
+        if (a === b && ei - i + (ej - j) > 2) {
+          found = [i, ei, j, ej];
+          break;
+        }
+      }
+      if (found) {
+        groups.push(found);
+        i = found[1];
+        minJ = found[3];
+      } else i += 1;
+    }
+    return groups;
+  }
+
   function compareTexts(leftParas, rightParas, leftName, rightName) {
     const leftItems = leftParas.map((p, i) => [i, p, normalize(p)]).filter((x) => x[2]);
     const rightItems = rightParas.map((p, i) => [i, p, normalize(p)]).filter((x) => x[2]);
@@ -408,7 +454,45 @@
     const pairRofL = Array(nA).fill(null);
     const pairLofR = Array(nB).fill(null);
 
-    for (const [tag, i1, i2, j1, j2] of getOpcodes(aNorms, bNorms)) {
+    const ops = [];
+    for (const op of getOpcodes(aNorms, bNorms)) {
+      if (op[0] !== "replace") {
+        ops.push(op);
+        continue;
+      }
+      let i = op[1];
+      let j = op[3];
+      const gap = (ei, ej) => {
+        if (i < ei && j < ej) ops.push(["replace", i, ei, j, ej]);
+        else if (i < ei) ops.push(["delete", i, ei, j, ej]);
+        else if (j < ej) ops.push(["insert", i, ei, j, ej]);
+      };
+      for (const [gi, gei, gj, gej] of regroupEqual(op[1], op[2], op[3], op[4], aNorms, bNorms)) {
+        gap(gi, gj);
+        ops.push(["regroup", gi, gei, gj, gej]);
+        i = gei;
+        j = gej;
+      }
+      gap(op[2], op[4]);
+    }
+
+    for (const [tag, i1, i2, j1, j2] of ops) {
+      if (tag === "regroup") {
+        // 按字符位置把两侧段落互相对应起来。
+        const link = (from, f1, f2, to, t1, t2, pairs) => {
+          let t = t1;
+          let tEnd = to[t1].length;
+          let pos = 0;
+          for (let f = f1; f < f2; f++) {
+            while (pos >= tEnd && t + 1 < t2) tEnd += to[++t].length;
+            pairs[f] = t;
+            pos += from[f].length;
+          }
+        };
+        link(aNorms, i1, i2, bNorms, j1, j2, pairRofL);
+        link(bNorms, j1, j2, aNorms, i1, i2, pairLofR);
+        continue;
+      }
       if (tag === "equal") {
         for (let k = 0; k < i2 - i1; k++) {
           const i = i1 + k;
@@ -561,19 +645,50 @@
     function walk(node) {
       if (!node || node.nodeType !== 1) return;
       const tag = localName(node);
-      if (tag === "fallback") return;
+      if (tag === "fallback" || tag === "movefrom") return;
       if (tag === "omath" || tag === "omathpara") {
         const tex = compact(node.textContent || "");
         if (tex) parts.push(" ", tex, " ");
         return;
       }
       if (tag === "t" && node.textContent) parts.push(node.textContent);
-      else if (tag === "tab") parts.push("\t");
-      else if (tag === "br") parts.push("\n");
+      else if (tag === "tab" || tag === "ptab") parts.push("\t");
+      else if (tag === "br" || tag === "cr") parts.push("\n");
+      else if (tag === "nobreakhyphen") parts.push("-");
       for (const ch of node.childNodes) walk(ch);
     }
     walk(p);
     return parts.join("");
+  }
+
+  // 内容控件、自定义 XML 等包装元素，里面的段落、行、单元格照常读取。
+  function isWrapper(tag) {
+    return tag === "sdt" || tag === "sdtcontent" || tag === "customxml";
+  }
+
+  function childrenNamed(parent, want, out) {
+    out = out || [];
+    for (const ch of parent.childNodes) {
+      if (ch.nodeType !== 1) continue;
+      const tag = localName(ch);
+      if (tag === want) out.push(ch);
+      else if (isWrapper(tag)) childrenNamed(ch, want, out);
+    }
+    return out;
+  }
+
+  // .docx 和 .doc 共用同一套表格输出：每行一段，空单元格（含合并后的续格）不输出，
+  // 同一单元格里的多个段落用空格连接。
+  function joinCell(parts) {
+    return parts.map(compact).filter(Boolean).join(" ");
+  }
+
+  function joinRow(cells) {
+    return cells.filter(Boolean).join(" | ").trim();
+  }
+
+  function isKeptPara(text) {
+    return !!text && !(NOISE_RE.test(text) && !normalize(text));
   }
 
   function cellText(tc) {
@@ -582,36 +697,19 @@
       for (const ch of parent.childNodes) {
         if (ch.nodeType !== 1) continue;
         const tag = localName(ch);
-        if (tag === "p") {
-          const t = compact(xmlText(ch));
-          if (t) parts.push(t);
-        } else if (tag === "tbl") {
-          parts.push(...tableRows(ch));
-        } else if (tag === "sdt") {
-          walk(ch);
-        } else if (tag === "sdtcontent" || tag === "tc") {
-          walk(ch);
-        }
+        if (tag === "p") parts.push(xmlText(ch));
+        else if (tag === "tbl") parts.push(...tableRows(ch));
+        else if (isWrapper(tag) || tag === "tc") walk(ch);
       }
     }
     walk(tc);
-    return parts.join(" ");
+    return joinCell(parts);
   }
 
   function tableRows(tbl) {
-    const rows = [];
-    for (const tr of tbl.childNodes) {
-      if (tr.nodeType !== 1 || localName(tr) !== "tr") continue;
-      const cells = [];
-      for (const tc of tr.childNodes) {
-        if (tc.nodeType !== 1 || localName(tc) !== "tc") continue;
-        const t = cellText(tc);
-        if (t) cells.push(t);
-      }
-      const line = cells.join(" | ").trim();
-      if (line) rows.push(line);
-    }
-    return rows;
+    return childrenNamed(tbl, "tr")
+      .map((tr) => joinRow(childrenNamed(tr, "tc").map(cellText)))
+      .filter(Boolean);
   }
 
   function extractFromBody(body) {
@@ -622,12 +720,10 @@
         const tag = localName(ch);
         if (tag === "p") {
           const text = compact(xmlText(ch));
-          if (!text) continue;
-          if (NOISE_RE.test(text) && !normalize(text)) continue;
-          raw.push(text);
+          if (isKeptPara(text)) raw.push(text);
         } else if (tag === "tbl") {
           raw.push(...tableRows(ch));
-        } else if (tag === "sdt" || tag === "sdtcontent") {
+        } else if (isWrapper(tag)) {
           walk(ch);
         }
       }
@@ -847,7 +943,7 @@
 
   function decodeUtf16le(bytes) {
     try {
-      return new TextDecoder("utf-16le").decode(bytes);
+      return new TextDecoder("utf-16le", { ignoreBOM: true }).decode(bytes);
     } catch (e) {
       var s = "";
       for (var i = 0; i + 1 < bytes.length; i += 2) {
@@ -855,49 +951,6 @@
       }
       return s;
     }
-  }
-
-  function cleanDocText(s) {
-    var out = [];
-    var i = 0;
-    while (i < s.length) {
-      var code = s.charCodeAt(i);
-      if (code === 0x13) {
-        i += 1;
-        var depth = 1;
-        while (i < s.length && depth > 0) {
-          var c2 = s.charCodeAt(i);
-          if (c2 === 0x13) depth += 1;
-          else if (c2 === 0x14) {
-            if (depth === 1) {
-              i += 1;
-              break;
-            }
-          } else if (c2 === 0x15) {
-            depth -= 1;
-            if (depth === 0) {
-              i += 1;
-              break;
-            }
-          }
-          i += 1;
-        }
-        continue;
-      }
-      if (code === 0x14 || code === 0x15) {
-        i += 1;
-        continue;
-      }
-      if (code === 0x01 || code === 0x02 || code === 0x03 || code === 0x04 || code === 0x05 || code === 0x08) {
-        i += 1;
-        continue;
-      }
-      if (code === 0x07) out.push(" | ");
-      else if (code === 0x0b || code === 0x0c || code === 0x0e || code === 0x0d) out.push("\n");
-      else if (code >= 32 || code === 9 || code === 10) out.push(s.charAt(i));
-      i += 1;
-    }
-    return out.join("");
   }
 
   function parasFromPlain(text) {
@@ -911,6 +964,238 @@
         if (NOISE_RE.test(p) && !normalize(p)) return false;
         return true;
       });
+  }
+
+  function viewOf(u8) {
+    return new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  }
+
+  // 读取 FibRgFcLcb 中第 index 项指向的数据。
+  function fibPart(word, table, index) {
+    var dv = viewOf(word);
+    var at = 154 + index * 8;
+    if (!table || at + 8 > word.length || index >= dvU16(dv, 152)) return null;
+    var fc = dvU32(dv, at);
+    var lcb = dvU32(dv, at + 4);
+    if (!lcb || fc + lcb > table.length) return null;
+    return table.subarray(fc, fc + lcb);
+  }
+
+  // 遍历一段 sprm 属性，visit(sprm, 操作数偏移)。
+  function eachSprm(bytes, start, end, visit) {
+    var dv = viewOf(bytes);
+    var sizes = [1, 1, 2, 4, 2, 2, 0, 3];
+    var i = start;
+    end = Math.min(end, bytes.length);
+    while (i + 2 < end) {
+      var sprm = dvU16(dv, i);
+      var spra = sprm >> 13;
+      var at = i + 2;
+      var size = sizes[spra];
+      if (spra === 6) {
+        if (sprm === 0xd608 || sprm === 0xd606) {
+          if (at + 2 > end) return;
+          size = dvU16(dv, at) + 1;
+        } else if (sprm === 0xc615 && bytes[at] === 255) {
+          var del = bytes[at + 1] || 0;
+          size = 3 + del * 4 + (bytes[at + 2 + del * 4] || 0) * 3;
+        } else size = bytes[at] + 1;
+      }
+      if (at + size > end) return;
+      visit(sprm, at, dv);
+      i = at + size;
+    }
+  }
+
+  // 读取格式页（FKP），返回按文件偏移排序的区间及查找函数。
+  function readFkpRuns(word, plc, entrySize, readRun) {
+    if (!plc || plc.length < 12) return null;
+    var dv = viewOf(word);
+    var pdv = viewOf(plc);
+    var n = Math.floor((plc.length - 4) / 8);
+    var runs = [];
+    for (var i = 0; i < n; i++) {
+      var page = (dvU32(pdv, 4 * (n + 1) + 4 * i) & 0x3fffff) * 512;
+      if (page + 512 > word.length) continue;
+      var crun = word[page + 511];
+      var entries = page + 4 * (crun + 1);
+      if (entries + crun * entrySize > page + 511) continue;
+      for (var j = 0; j < crun; j++) {
+        var off = word[entries + j * entrySize] * 2;
+        runs.push({
+          from: dvU32(dv, page + 4 * j),
+          to: dvU32(dv, page + 4 * (j + 1)),
+          props: off ? readRun(page + off, page + 511) : null,
+        });
+      }
+    }
+    if (!runs.length) return null;
+    runs.sort(function (a, b) {
+      return a.from - b.from;
+    });
+    return function (fc) {
+      var lo = 0;
+      var hi = runs.length - 1;
+      while (lo <= hi) {
+        var mid = (lo + hi) >> 1;
+        var r = runs[mid];
+        if (fc < r.from) hi = mid - 1;
+        else if (fc >= r.to) lo = mid + 1;
+        else return r.props;
+      }
+      return null;
+    };
+  }
+
+  function applyParaSprms(props, bytes, start, end, data) {
+    eachSprm(bytes, start, end, function (sprm, at, dv) {
+      var v = bytes[at];
+      if (sprm === 0x2416) props.inTable = !!v; // sprmPFInTable
+      else if (sprm === 0x2417) props.rowEnd = !!v; // sprmPFTtp
+      else if (sprm === 0x6649) props.depth = dvU32(dv, at); // sprmPItap
+      else if (sprm === 0x664a) props.depth += dv.getInt32(at, true); // sprmPDtap
+      else if (sprm === 0x244b) props.innerCell = !!v; // sprmPFInnerTableCell
+      else if (sprm === 0x244c) props.innerRowEnd = !!v; // sprmPFInnerTtp
+      else if ((sprm === 0x6646 || sprm === 0x6645) && data) {
+        // 过长的表格属性存放在 Data 流里。
+        var pos = dvU32(dv, at);
+        if (pos + 2 <= data.length) applyParaSprms(props, data, pos + 2, pos + 2 + dvU16(viewOf(data), pos), null);
+      }
+    });
+  }
+
+  function readParaProps(word, table, data) {
+    return readFkpRuns(word, fibPart(word, table, 13), 13, function (at, limit) {
+      var cb = word[at];
+      var start = cb ? at + 1 : at + 2;
+      var len = cb ? 2 * cb - 1 : 2 * word[at + 1];
+      var props = { inTable: false, rowEnd: false, depth: 0, innerCell: false, innerRowEnd: false };
+      applyParaSprms(props, word, start + 2, Math.min(start + len, limit), data);
+      return props;
+    });
+  }
+
+  function readCharProps(word, table) {
+    return readFkpRuns(word, fibPart(word, table, 12), 1, function (at, limit) {
+      var props = null;
+      eachSprm(word, at + 1, Math.min(at + 1 + word[at], limit), function (sprm, o, dv) {
+        if (sprm === 0x0800 && word[o] === 1) {
+          props = props || {};
+          props.deleted = true; // sprmCFRMarkDel：修订中删去的文字
+        } else if (sprm === 0x6a09) {
+          props = props || {};
+          props.symbol = dvU16(dv, o + 2); // sprmCSymbol
+        }
+      });
+      return props;
+    });
+  }
+
+  function readSectionEnds(word, table) {
+    var ends = {};
+    var plc = fibPart(word, table, 6);
+    if (!plc || plc.length < 20) return ends;
+    var dv = viewOf(plc);
+    var n = Math.floor((plc.length - 4) / 16);
+    for (var i = 1; i < n; i++) ends[dvU32(dv, 4 * i) - 1] = true;
+    return ends;
+  }
+
+  function newTableLevel() {
+    return { rows: [], cells: [], parts: [] };
+  }
+
+  // 把 .doc 的字符流按段落属性还原成与 .docx 相同的段落和表格行。
+  function parasFromDoc(text, base, info) {
+    var out = [];
+    var levels = []; // levels[0] 是最外层表格
+    var buf = [];
+    var fields = []; // true 表示仍在域代码中
+    var hidden = 0;
+
+    function closeCell(lv) {
+      lv.cells.push(joinCell(lv.parts));
+      lv.parts = [];
+    }
+    function closeRow(lv) {
+      if (lv.parts.length) closeCell(lv);
+      var line = joinRow(lv.cells);
+      if (line) lv.rows.push(line);
+      lv.cells = [];
+    }
+    function closeLevels(depth) {
+      while (levels.length > depth) {
+        var lv = levels.pop();
+        closeRow(lv);
+        var target = levels.length ? levels[levels.length - 1].parts : out;
+        for (var k = 0; k < lv.rows.length; k++) target.push(lv.rows[k]);
+      }
+    }
+    function endPara(code, props) {
+      var para = buf.join("");
+      buf = [];
+      var depth = 0;
+      if (props && (props.inTable || props.rowEnd || props.depth > 0)) depth = Math.max(1, Math.min(props.depth || 1, 64));
+      if (code === 0x07 && !depth) depth = 1;
+      closeLevels(depth);
+      if (!depth) {
+        var t = compact(para);
+        if (isKeptPara(t)) out.push(t);
+        return;
+      }
+      while (levels.length < depth) levels.push(newTableLevel());
+      var lv = levels[depth - 1];
+      lv.parts.push(para);
+      if (depth === 1) {
+        if (props && props.rowEnd) {
+          if (!compact(para)) lv.parts.pop();
+          closeRow(lv);
+        } else if (code === 0x07) closeCell(lv);
+      } else if (props.innerRowEnd) {
+        if (!compact(para)) lv.parts.pop();
+        closeRow(lv);
+      } else if (props.innerCell || code === 0x07) closeCell(lv);
+    }
+
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      if (code === 0x13) {
+        fields.push(true);
+        hidden += 1;
+        continue;
+      }
+      if (code === 0x14 || code === 0x15) {
+        if (fields.length) {
+          if (fields[fields.length - 1]) hidden -= 1;
+          if (code === 0x14) fields[fields.length - 1] = false;
+          else fields.pop();
+        }
+        continue;
+      }
+      var cp = base + i;
+      var chp = info.charAt(cp);
+      if (code === 0x07 || code === 0x0d || (code === 0x0c && info.sectionEnds[cp])) {
+        if (hidden && code !== 0x07) continue;
+        endPara(code, info.paraAt(cp));
+        continue;
+      }
+      if (hidden || (chp && chp.deleted)) continue;
+      if (chp && chp.symbol) continue; // 与 .docx 的 w:sym 一致，不计入文字
+      if (code === 0x0b || code === 0x0c || code === 0x0e) buf.push("\n");
+      else if (code === 0x1e) buf.push("-");
+      else if (code >= 32 || code === 9 || code === 10) buf.push(text.charAt(i));
+    }
+    if (buf.length) endPara(0x0d, null);
+    closeLevels(0);
+    return out;
+  }
+
+  // 读不到段落属性时的退路：把连续两个单元格结束符当作行尾。
+  function guessParaProps(text) {
+    return function (cp) {
+      if (text.charCodeAt(cp) === 0x07 && text.charCodeAt(cp - 1) === 0x07) return { inTable: true, rowEnd: true, depth: 1 };
+      return null;
+    };
   }
 
   function extractDocBinary(buf) {
@@ -938,6 +1223,7 @@
     var fcMin = dvU32(dv, 0x18);
     var fcMac = dvU32(dv, 0x1c);
     var text = "";
+    var pieces = [];
     var fcClx = 0;
     var lcbClx = 0;
     if (word.length > 426) {
@@ -967,6 +1253,7 @@
         var pdv = new DataView(pcdt.buffer, pcdt.byteOffset, pcdt.byteLength);
         var parts = [];
         var pcdOff = 4 * (n + 1);
+        var cpAt = 0;
         for (i = 0; i < n; i++) {
           var cp0 = dvU32(pdv, 4 * i);
           var cp1 = dvU32(pdv, 4 * (i + 1));
@@ -975,21 +1262,65 @@
           var fcComp = dvU32(pdv, pcdOff + 8 * i + 2);
           var fc = fcComp & 0x3fffffff;
           var compressed = !!(fcComp & 0x40000000);
-          if (compressed) {
-            var offc = Math.floor(fc / 2);
-            parts.push(decodeWordAnsi(word.subarray(offc, offc + count), lid));
-          } else {
-            parts.push(decodeUtf16le(word.subarray(fc, fc + count * 2)));
-          }
+          // 压缩存储的片段固定为单字节编码，每个字节对应一个字符。
+          var off = compressed ? Math.floor(fc / 2) : fc;
+          var piece = compressed
+            ? decodeWordAnsi(word.subarray(off, off + count), 0)
+            : decodeUtf16le(word.subarray(off, off + count * 2));
+          pieces.push({ cp: cpAt, off: off, width: compressed ? 1 : 2 });
+          parts.push(piece);
+          cpAt += piece.length;
         }
         text = parts.join("");
       }
     }
-    if (!text && fcMac > fcMin && fcMac <= word.length) {
+    var paras;
+    if (text) {
+      var paraProps = null;
+      var charProps = null;
+      var sectionEnds = {};
+      try {
+        paraProps = readParaProps(word, table, findStream("Data"));
+        charProps = readCharProps(word, table);
+        sectionEnds = readSectionEnds(word, table);
+      } catch (eProps) {}
+      var cur = 0;
+      var fcOf = function (cp) {
+        if (cp < pieces[cur].cp) cur = 0;
+        while (cur + 1 < pieces.length && pieces[cur + 1].cp <= cp) cur += 1;
+        return pieces[cur].off + (cp - pieces[cur].cp) * pieces[cur].width;
+      };
+      var info = {
+        sectionEnds: sectionEnds,
+        paraAt: paraProps
+          ? function (cp) {
+              return paraProps(fcOf(cp));
+            }
+          : guessParaProps(text),
+        charAt: function (cp) {
+          return charProps ? charProps(fcOf(cp)) : null;
+        },
+      };
+      // 与 .docx 一样只取正文和正文中的文本框，不取页眉页脚、脚注尾注和批注。
+      var ccp = [];
+      for (var ci = 0; ci < 7; ci++) ccp.push(dvU32(dv, 0x4c + 4 * ci));
+      var mainLen = ccp[0] > 0 && ccp[0] <= text.length ? ccp[0] : text.length;
+      paras = parasFromDoc(text.slice(0, mainLen), 0, info);
+      var boxAt = ccp[0] + ccp[1] + ccp[2] + ccp[3] + ccp[4] + ccp[5];
+      if (mainLen < text.length && ccp[6] > 0 && boxAt < text.length) {
+        paras = paras.concat(parasFromDoc(text.slice(boxAt, boxAt + ccp[6]), boxAt, info));
+      }
+    } else if (fcMac > fcMin && fcMac <= word.length) {
       var raw = word.subarray(fcMin, fcMac);
       text = nFib >= 193 ? decodeUtf16le(raw) : decodeWordAnsi(raw, lid);
-    }
-    var paras = parasFromPlain(cleanDocText(text));
+      paras = parasFromDoc(text, 0, {
+        sectionEnds: {},
+        paraAt: guessParaProps(text),
+        charAt: function () {
+          return null;
+        },
+      });
+    } else paras = [];
     if (!paras.length) throw new Error("读不到文字。若文件打不开，请另存为 .docx 再试");
     return paras;
   }
